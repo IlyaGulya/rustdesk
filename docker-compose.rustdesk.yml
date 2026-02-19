@@ -1,0 +1,173 @@
+version: "3.8"
+
+# ==============================================================
+# RustDesk Self-Hosted: hbbs + hbbr + rustdesk-api + auto-backup
+# ==============================================================
+#
+# МИГРАЦИЯ С СУЩЕСТВУЮЩЕГО hbbs/hbbr:
+#   1. Скопируйте id_ed25519 и id_ed25519.pub из старого hbbs в ./data/hbbs/
+#   2. Убедитесь что порты и адрес сервера совпадают со старыми
+#   3. Клиенты подхватят API-сервер автоматически (порт rendezvous - 2 = 21114)
+#
+# ПЕРВЫЙ ЗАПУСК:
+#   1. Скопируйте .env.example в .env и заполните
+#   2. docker compose -f docker-compose.rustdesk.yml up -d
+#   3. Посмотрите пароль админа: docker compose -f docker-compose.rustdesk.yml logs rustdesk-api | grep "Admin Password"
+#   4. Войдите в веб-панель: http://<server>:21114/_admin/
+#
+# БЕКАПЫ:
+#   Автоматические бекапы каждые 6 часов в ./backups/
+#   Хранятся последние 30 копий (~ 7.5 дней)
+#   Для ручного бекапа: docker compose -f docker-compose.rustdesk.yml exec backup /backup.sh
+
+networks:
+  rustdesk:
+    driver: bridge
+
+services:
+  # ─── ID/Rendezvous Server ──────────────────────────────────
+  hbbs:
+    image: rustdesk/rustdesk-server:latest
+    container_name: rustdesk-hbbs
+    command: hbbs -r ${RUSTDESK_DOMAIN}:21117 -k _
+    ports:
+      - "21115:21115"
+      - "21116:21116"
+      - "21116:21116/udp"
+      - "21118:21118"
+    volumes:
+      - ./data/hbbs:/root
+    networks:
+      - rustdesk
+    depends_on:
+      - hbbr
+    restart: unless-stopped
+
+  # ─── Relay Server ──────────────────────────────────────────
+  hbbr:
+    image: rustdesk/rustdesk-server:latest
+    container_name: rustdesk-hbbr
+    command: hbbr -k _
+    ports:
+      - "21117:21117"
+      - "21119:21119"
+    volumes:
+      - ./data/hbbr:/root
+    networks:
+      - rustdesk
+    restart: unless-stopped
+
+  # ─── API Server (address book, login, web console) ─────────
+  rustdesk-api:
+    image: lejianwen/rustdesk-api:latest
+    container_name: rustdesk-api
+    ports:
+      - "21114:21114"
+    environment:
+      - TZ=${TZ:-UTC}
+
+      # ── Подключение к hbbs/hbbr ──
+      - RUSTDESK_API_RUSTDESK_ID_SERVER=${RUSTDESK_DOMAIN}:21116
+      - RUSTDESK_API_RUSTDESK_RELAY_SERVER=${RUSTDESK_DOMAIN}:21117
+      - RUSTDESK_API_RUSTDESK_API_SERVER=http://${RUSTDESK_DOMAIN}:21114
+      - RUSTDESK_API_RUSTDESK_KEY_FILE=/hbbs-data/id_ed25519.pub
+
+      # ── Безопасность ──
+      - RUSTDESK_API_APP_REGISTER=${ALLOW_REGISTRATION:-false}
+      - RUSTDESK_API_APP_CAPTCHA_THRESHOLD=3
+      - RUSTDESK_API_APP_BAN_THRESHOLD=10
+      - RUSTDESK_API_APP_TOKEN_EXPIRE=168h
+      - RUSTDESK_API_APP_DISABLE_PWD_LOGIN=false
+
+      # ── БД ──
+      - RUSTDESK_API_GORM_TYPE=sqlite
+
+      # ── Интерфейс ──
+      - RUSTDESK_API_LANG=${LANG:-en}
+      - RUSTDESK_API_APP_WEB_CLIENT=1
+      - RUSTDESK_API_APP_SHOW_SWAGGER=0
+      - RUSTDESK_API_GIN_MODE=release
+    volumes:
+      # Данные API (SQLite БД)
+      - ./data/api:/app/data
+      # Доступ к ключу hbbs (read-only)
+      - ./data/hbbs:/hbbs-data:ro
+      # Логи
+      - ./data/api-logs:/app/runtime
+    networks:
+      - rustdesk
+    depends_on:
+      - hbbs
+    restart: unless-stopped
+
+  # ─── Автоматические бекапы ─────────────────────────────────
+  backup:
+    image: alpine:3.19
+    container_name: rustdesk-backup
+    entrypoint: /bin/sh
+    command:
+      - -c
+      - |
+        # Установка sqlite3 для корректного бекапа
+        apk add --no-cache sqlite
+
+        # Скрипт бекапа
+        cat > /backup.sh << 'SCRIPT'
+        #!/bin/sh
+        set -e
+        TIMESTAMP=$$(date +%Y%m%d_%H%M%S)
+        BACKUP_DIR="/backups/$${TIMESTAMP}"
+        mkdir -p "$$BACKUP_DIR"
+
+        echo "[$$TIMESTAMP] Starting backup..."
+
+        # 1. Бекап SQLite через .backup (безопасно при активной записи)
+        if [ -f /data/api/rustdeskapi.db ]; then
+          sqlite3 /data/api/rustdeskapi.db ".backup '$$BACKUP_DIR/rustdeskapi.db'"
+          echo "  ✓ API database backed up"
+        else
+          echo "  ⚠ API database not found, skipping"
+        fi
+
+        # 2. Бекап ключей hbbs
+        cp -a /data/hbbs/id_ed25519 "$$BACKUP_DIR/" 2>/dev/null && echo "  ✓ hbbs private key" || true
+        cp -a /data/hbbs/id_ed25519.pub "$$BACKUP_DIR/" 2>/dev/null && echo "  ✓ hbbs public key" || true
+
+        # 3. Бекап БД hbbs (если есть)
+        if [ -f /data/hbbs/db_v2.sqlite3 ]; then
+          sqlite3 /data/hbbs/db_v2.sqlite3 ".backup '$$BACKUP_DIR/hbbs_db_v2.sqlite3'"
+          echo "  ✓ hbbs database backed up"
+        fi
+
+        # 4. Бекап логов API (последний файл)
+        cp -a /data/api-logs/log.txt "$$BACKUP_DIR/" 2>/dev/null && echo "  ✓ API logs" || true
+
+        # 5. Сжатие
+        cd /backups
+        tar czf "$${TIMESTAMP}.tar.gz" "$$TIMESTAMP" && rm -rf "$$TIMESTAMP"
+        echo "  ✓ Compressed to $${TIMESTAMP}.tar.gz"
+
+        # 6. Ротация — оставляем последние N бекапов
+        KEEP=${BACKUP_KEEP_COUNT:-30}
+        ls -1t /backups/*.tar.gz 2>/dev/null | tail -n +$$((KEEP + 1)) | xargs -r rm -f
+        echo "  ✓ Rotation done (keeping $$KEEP latest)"
+
+        SIZE=$$(du -sh /backups/ | cut -f1)
+        echo "[$$TIMESTAMP] Backup complete. Total backup size: $$SIZE"
+        SCRIPT
+        chmod +x /backup.sh
+
+        # Первый бекап при старте
+        /backup.sh
+
+        # Бекап каждые 6 часов
+        while true; do
+          sleep ${BACKUP_INTERVAL_SECONDS:-21600}
+          /backup.sh
+        done
+    volumes:
+      - ./data/api:/data/api:ro
+      - ./data/hbbs:/data/hbbs:ro
+      - ./data/api-logs:/data/api-logs:ro
+      - ./backups:/backups
+    restart: unless-stopped
